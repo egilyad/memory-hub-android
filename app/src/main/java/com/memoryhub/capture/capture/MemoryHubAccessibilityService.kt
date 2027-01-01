@@ -65,18 +65,26 @@ class MemoryHubAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null) return
+        if (event == null) {
+            cancelPendingCapture()
+            return
+        }
 
-        val packageName = event.packageName?.toString() ?: return
+        val packageName = event.packageName?.toString()
 
-        if (packageName != TARGET_PACKAGE) return
+        // Fail closed: any event from another or unknown package
+        // cancels the pending capture.
+        if (packageName != TARGET_PACKAGE) {
+            cancelPendingCapture()
+            return
+        }
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
-                lastScheduledPackage = packageName
+                lastScheduledPackage = TARGET_PACKAGE
 
                 handler.removeCallbacks(captureRunnable)
                 handler.postDelayed(captureRunnable, DEBOUNCE_MS)
@@ -84,13 +92,34 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         }
     }
 
-    override fun onInterrupt() {
+    private fun cancelPendingCapture() {
         handler.removeCallbacks(captureRunnable)
+        lastScheduledPackage = null
+    }
+
+    override fun onInterrupt() {
+        cancelPendingCapture()
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(captureRunnable)
+        cancelPendingCapture()
         super.onDestroy()
+    }
+
+    private fun isTargetPackage(
+        node: AccessibilityNodeInfo?
+    ): Boolean {
+        return node?.packageName?.toString() == TARGET_PACKAGE
+    }
+
+    private fun isTargetAppActive(): Boolean {
+        val activeRoot = rootInActiveWindow ?: return false
+
+        return try {
+            isTargetPackage(activeRoot)
+        } finally {
+            activeRoot.recycle()
+        }
     }
 
     private fun captureVisibleContent() {
@@ -99,14 +128,30 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return
 
         try {
+            // Verify the actual window, not just the event package.
+            if (!isTargetPackage(root)) {
+                Log.w(TAG, "Capture cancelled: active window is not ChatGPT")
+                return
+            }
+
             val collected = StringBuilder()
             collectText(root, collected)
 
             val text = normalizeText(collected.toString())
 
             if (text.length < 30) return
+
             if (text.length > MAX_TEXT_LENGTH) {
                 Log.w(TAG, "Captured text exceeds limit")
+                return
+            }
+
+            // Recheck immediately before saving.
+            if (lastScheduledPackage != TARGET_PACKAGE ||
+                !isTargetPackage(root) ||
+                !isTargetAppActive()
+            ) {
+                Log.w(TAG, "Capture cancelled: ChatGPT is no longer active")
                 return
             }
 
@@ -124,6 +169,9 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         output: StringBuilder
     ) {
         if (node == null) return
+
+        // Never collect unsent text from editable or password fields.
+        if (node.isEditable || node.isPassword) return
 
         val text = node.text?.toString()
         val description = node.contentDescription?.toString()
@@ -184,6 +232,14 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             }
 
             captureFile.parentFile?.mkdirs()
+
+            // Final privacy check immediately before file write.
+            if (lastScheduledPackage != TARGET_PACKAGE ||
+                !isTargetAppActive()
+            ) {
+                Log.w(TAG, "Save cancelled: ChatGPT is no longer active")
+                return
+            }
 
             captureFile.appendText(
                 json.toString() + "\n",
