@@ -8,8 +8,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -23,12 +25,15 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
         private const val TAG = "MemoryHubService"
         private const val TARGET_PACKAGE = "com.openai.chatgpt"
-        private const val MAX_HASHES = 3000
-        private const val MAX_TEXT_LENGTH = 20000
+
         private const val DEBOUNCE_MS = 2200L
         private const val CONFIRM_DELAY_MS = 900L
         private const val REQUIRED_STABLE_PASSES = 2
         private const val MAX_CONFIRMATION_ATTEMPTS = 4
+
+        private const val TRACKS_PREF = "active_message_tracks"
+        private const val TRACK_MAX_AGE_MS = 15 * 60 * 1000L
+        private const val MAX_TRACKS = 150
     }
 
     private data class MessageCandidate(
@@ -42,6 +47,18 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val text: String,
         val top: Int,
         val bottom: Int
+    )
+
+    private data class MessageTrack(
+        val messageKey: String,
+        val role: String,
+        var text: String,
+        var top: Int,
+        var bottom: Int,
+        val capturedAt: Long,
+        var updatedAt: Long,
+        var revision: Int,
+        var lastSeenAt: Long
     )
 
     private val handler = Handler(Looper.getMainLooper())
@@ -62,7 +79,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         File(filesDir, "$CAPTURE_FILE.backup.previous")
     }
 
-    private val seenHashes = LinkedHashSet<String>()
+    private val activeTracks = mutableListOf<MessageTrack>()
 
     private var lastScheduledPackage: String? = null
     private var lastSnapshotSignature = ""
@@ -77,7 +94,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
 
         restoreCaptureFile()
-        rebuildIndex()
+        loadTracks()
         updateStatistics()
 
         Log.i(TAG, "Memory Hub service connected")
@@ -166,7 +183,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             }
 
             val signature = candidates.joinToString("\n---\n") {
-                "${it.role}\n${it.text}"
+                "${it.role}\n${it.top}\n${it.bottom}\n${it.text}"
             }
 
             if (signature == lastSnapshotSignature) {
@@ -178,7 +195,8 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
             confirmationAttempts++
 
-            if (stablePasses < REQUIRED_STABLE_PASSES &&
+            if (
+                stablePasses < REQUIRED_STABLE_PASSES &&
                 confirmationAttempts < MAX_CONFIRMATION_ATTEMPTS
             ) {
                 handler.removeCallbacks(captureRunnable)
@@ -193,23 +211,22 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                 return
             }
 
-            if (lastScheduledPackage != TARGET_PACKAGE ||
+            if (
+                lastScheduledPackage != TARGET_PACKAGE ||
                 !isTargetPackage(root) ||
                 !isTargetAppActive()
             ) {
                 return
---- More lines available. Use offset=201 to continue reading. Total lines: 725 ---
             }
 
             val generating = containsGenerationStopControl(root)
 
             val readyMessages = candidates.filter { candidate ->
-                candidate.text.length in 2..MAX_TEXT_LENGTH &&
+                candidate.text.length >= 2 &&
                     (!generating || candidate.role != "assistant")
             }
 
             saveMessages(readyMessages)
-
             resetStability()
 
         } catch (e: Exception) {
@@ -234,7 +251,6 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val unknownMessages = mutableListOf<MessageCandidate>()
 
         inspectTree(
-            root = root,
             current = root,
             screenWidth = screenWidth,
             userMessages = userMessages,
@@ -249,13 +265,12 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
         return (
             userMessages +
-            assistantMessages +
-            unknownMessages
-        ).sortedBy { it.top }
+                assistantMessages +
+                unknownMessages
+            ).sortedBy { it.top }
     }
 
     private fun inspectTree(
-        root: AccessibilityNodeInfo,
         current: AccessibilityNodeInfo,
         screenWidth: Int,
         userMessages: MutableList<MessageCandidate>,
@@ -272,11 +287,11 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
         val isUserContainer =
             !isRoot &&
-            className.endsWith("View") &&
-            !className.endsWith("TextView") &&
-            bounds.left >= screenWidth * 0.45f &&
-            bounds.right >= screenWidth * 0.85f &&
-            bounds.width() <= screenWidth * 0.72f
+                className.endsWith("View") &&
+                !className.endsWith("TextView") &&
+                bounds.left >= screenWidth * 0.45f &&
+                bounds.right >= screenWidth * 0.85f &&
+                bounds.width() <= screenWidth * 0.72f
 
         if (isUserContainer) {
             val text = normalizeText(
@@ -297,19 +312,18 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             return
         }
 
-        val text = current.text?.toString()?.trim().orEmpty()
-
+        val text = current.text?.toString().orEmpty()
         val isTextView = className.endsWith("TextView")
 
         if (isTextView && text.isNotBlank()) {
             val isAssistantBlock =
                 bounds.left <= screenWidth * 0.35f &&
-                bounds.width() >= screenWidth * 0.45f
+                    bounds.width() >= screenWidth * 0.45f
 
             val isUnknownBlock =
                 !isAssistantBlock &&
-                bounds.width() >= screenWidth * 0.35f &&
-                text.length >= 30
+                    bounds.width() >= screenWidth * 0.35f &&
+                    text.length >= 30
 
             if (isAssistantBlock && !isLikelyUiLabel(text)) {
                 assistantSegments.add(
@@ -319,7 +333,10 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                         bottom = bounds.bottom
                     )
                 )
-            } else if (isUnknownBlock && !isLikelyUiLabel(text)) {
+            } else if (
+                isUnknownBlock &&
+                !isLikelyUiLabel(text)
+            ) {
                 unknownMessages.add(
                     MessageCandidate(
                         role = "unknown",
@@ -336,7 +353,6 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
             try {
                 inspectTree(
-                    root = root,
                     current = child,
                     screenWidth = screenWidth,
                     userMessages = userMessages,
@@ -399,7 +415,6 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
             if (index > 0) {
                 val gap = segment.top - currentBottom
---- More lines available. Use offset=401 to continue reading. Total lines: 725 ---
 
                 if (gap > 120) {
                     val mergedText = normalizeText(
@@ -461,10 +476,15 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             "прочитать вслух",
             "остановить",
             "сообщение",
-            "обработка заняла"
+            "обработка заняла",
+            "good response",
+            "bad response",
+            "copy",
+            "share",
+            "read aloud"
         )
 
-        return labels.any { value.startsWith(it) }
+        return labels.any { value == it }
     }
 
     private fun containsGenerationStopControl(
@@ -472,15 +492,19 @@ class MemoryHubAccessibilityService : AccessibilityService() {
     ): Boolean {
         if (node == null) return false
 
-        val text = node.text?.toString().orEmpty().lowercase()
+        val text = node.text?.toString().orEmpty().trim().lowercase()
         val description =
-            node.contentDescription?.toString().orEmpty().lowercase()
+            node.contentDescription?.toString().orEmpty().trim().lowercase()
+
+        val stopLabels = setOf(
+            "остановить",
+            "stop generating",
+            "stop"
+        )
 
         if (
-            text == "остановить" ||
-            text == "stop generating" ||
-            description == "остановить" ||
-            description == "stop generating"
+            text in stopLabels ||
+            description in stopLabels
         ) {
             return true
         }
@@ -503,10 +527,8 @@ class MemoryHubAccessibilityService : AccessibilityService() {
     private fun normalizeText(value: String): String {
         return value
             .replace('\u00A0', ' ')
-            .lines()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString("\n")
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
             .trim()
     }
 
@@ -520,124 +542,345 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun commonPrefixRatio(
+        first: String,
+        second: String
+    ): Double {
+        if (first == second) return 1.0
+        if (first.isEmpty() || second.isEmpty()) return 0.0
+
+        val limit = minOf(first.length, second.length)
+        var index = 0
+
+        while (
+            index < limit &&
+            first[index] == second[index]
+        ) {
+            index++
+        }
+
+        return index.toDouble() /
+            maxOf(first.length, second.length).toDouble()
+    }
+
+    private fun trackScore(
+        candidate: MessageCandidate,
+        track: MessageTrack
+    ): Double {
+        if (candidate.role != track.role) return -1.0
+
+        val topDifference = kotlin.math.abs(
+            candidate.top - track.top
+        )
+
+        val overlap = maxOf(
+            0,
+            minOf(candidate.bottom, track.bottom) -
+                maxOf(candidate.top, track.top)
+        )
+
+        val candidateHeight = maxOf(
+            1,
+            candidate.bottom - candidate.top
+        )
+
+        val trackHeight = maxOf(
+            1,
+            track.bottom - track.top
+        )
+
+        val overlapRatio = overlap.toDouble() /
+            minOf(candidateHeight, trackHeight).toDouble()
+
+        if (topDifference > 260 && overlapRatio < 0.25) {
+            return -1.0
+        }
+
+        val textSimilarity = commonPrefixRatio(
+            candidate.text,
+            track.text
+        )
+
+        if (
+            textSimilarity < 0.25 &&
+            topDifference > 45 &&
+            overlapRatio < 0.50
+        ) {
+            return -1.0
+        }
+
+        return textSimilarity * 1000.0 -
+            topDifference.toDouble() +
+            overlapRatio * 100.0
+    }
+
+    private fun loadTracks() {
+        activeTracks.clear()
+
+        try {
+            val raw = prefs.getString(TRACKS_PREF, null)
+                ?: return
+
+            val array = JSONArray(raw)
+            val now = System.currentTimeMillis()
+
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+
+                val track = MessageTrack(
+                    messageKey = item.optString("messageKey"),
+                    role = item.optString("role", "unknown"),
+                    text = item.optString("text"),
+                    top = item.optInt("top"),
+                    bottom = item.optInt("bottom"),
+                    capturedAt = item.optLong("capturedAt"),
+                    updatedAt = item.optLong("updatedAt"),
+                    revision = item.optInt("revision", 0),
+                    lastSeenAt = item.optLong("lastSeenAt")
+                )
+
+                if (
+                    track.messageKey.isNotBlank() &&
+                    track.text.isNotBlank() &&
+                    now - track.lastSeenAt <= TRACK_MAX_AGE_MS
+                ) {
+                    activeTracks.add(track)
+                }
+            }
+
+            trimTracks()
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not load active message tracks", e)
+            activeTracks.clear()
+        }
+    }
+
+    private fun persistTracks() {
+        try {
+            trimTracks()
+
+            val array = JSONArray()
+
+            activeTracks.forEach { track ->
+                array.put(
+                    JSONObject().apply {
+                        put("messageKey", track.messageKey)
+                        put("role", track.role)
+                        put("text", track.text)
+                        put("top", track.top)
+                        put("bottom", track.bottom)
+                        put("capturedAt", track.capturedAt)
+                        put("updatedAt", track.updatedAt)
+                        put("revision", track.revision)
+                        put("lastSeenAt", track.lastSeenAt)
+                    }
+                )
+            }
+
+            prefs.edit()
+                .putString(TRACKS_PREF, array.toString())
+                .apply()
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Could not persist message tracks", e)
+        }
+    }
+
+    private fun trimTracks() {
+        val now = System.currentTimeMillis()
+
+        activeTracks.removeAll {
+            now - it.lastSeenAt > TRACK_MAX_AGE_MS
+        }
+
+        while (activeTracks.size > MAX_TRACKS) {
+            activeTracks.removeAt(0)
+        }
+    }
+
     @Synchronized
     private fun saveMessages(
         messages: List<MessageCandidate>
     ) {
         if (messages.isEmpty()) return
 
+        if (
+            lastScheduledPackage != TARGET_PACKAGE ||
+            !isTargetAppActive()
+        ) {
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        val matchedKeys = mutableSetOf<String>()
+        var lastSavedText: String? = null
+                var savedCount = 0
+
         try {
-            val now = System.currentTimeMillis()
-            val newLines = mutableListOf<String>()
-            var lastSavedText: String? = null
+            for (message in messages.sortedBy { it.top }) {
+                val text = normalizeText(message.text)
 
-            for (message in messages) {
-                val text = message.text.trim()
+                if (text.length < 2) continue
 
-                if (text.length !in 2..MAX_TEXT_LENGTH) continue
+                val bestTrack = activeTracks
+                    .asSequence()
+                    .filter { it.messageKey !in matchedKeys }
+                    .map { track ->
+                        track to trackScore(message, track)
+                    }
+                    .filter { it.second >= 0.0 }
+                    .maxByOrNull { it.second }
+                    ?.first
 
-                val hash = hashText(
-                    "${message.role}\n$text"
-                )
+                if (bestTrack != null) {
+                    matchedKeys.add(bestTrack.messageKey)
 
-                if (seenHashes.contains(hash)) continue
+                    bestTrack.top = message.top
+                    bestTrack.bottom = message.bottom
+                    bestTrack.lastSeenAt = now
 
-                val json = JSONObject().apply {
-                    put("id", UUID.randomUUID().toString())
-                    put("role", message.role)
-                    put("text", text)
-                    put("capturedAt", now)
-                    put("hash", hash)
-                    put("schemaVersion", 2)
-                    put("source", "accessibility-message")
+                    if (bestTrack.text == text) {
+                        continue
+                    }
+
+                    val nextRevision = bestTrack.revision + 1
+                    val contentHash = hashText(text)
+                    val legacyHash = hashText(
+                        "${message.role}\n$text"
+                    )
+
+                    val json = createRecord(
+                        messageKey = bestTrack.messageKey,
+                        revision = nextRevision,
+                        role = message.role,
+                        text = text,
+                        capturedAt = bestTrack.capturedAt,
+                        updatedAt = now,
+                        legacyHash = legacyHash,
+                        contentHash = contentHash
+                    )
+
+                    if (!appendRecord(json)) {
+                        continue
+                    }
+
+                    bestTrack.text = text
+                    bestTrack.revision = nextRevision
+                    bestTrack.updatedAt = now
+
+                    savedCount++
+                    lastSavedText = text
+
+                } else {
+                    val messageKey = UUID.randomUUID().toString()
+                    val contentHash = hashText(text)
+                    val legacyHash = hashText(
+                        "${message.role}\n$text"
+                    )
+
+                    val json = createRecord(
+                        messageKey = messageKey,
+                        revision = 1,
+                        role = message.role,
+                        text = text,
+                        capturedAt = now,
+                        updatedAt = now,
+                        legacyHash = legacyHash,
+                        contentHash = contentHash
+                    )
+
+                    if (!appendRecord(json)) {
+                        continue
+                    }
+
+                    val newTrack = MessageTrack(
+                        messageKey = messageKey,
+                        role = message.role,
+                        text = text,
+                        top = message.top,
+                        bottom = message.bottom,
+                        capturedAt = now,
+                        updatedAt = now,
+                        revision = 1,
+                        lastSeenAt = now
+                    )
+
+                    activeTracks.add(newTrack)
+                    matchedKeys.add(messageKey)
+
+                    savedCount++
+                    lastSavedText = text
                 }
-
-                newLines.add(json.toString())
-                seenHashes.add(hash)
-                lastSavedText = text
             }
 
-            if (newLines.isEmpty()) return
+            persistTracks()
 
-            if (lastScheduledPackage != TARGET_PACKAGE ||
-                !isTargetAppActive()
-            ) {
-                return
-            }
+            if (savedCount > 0) {
+                prefs.edit()
+                    .putInt(KEY_COUNT, countLines(captureFile))
+                    .putString(
+                        KEY_LAST_TEXT,
+                        lastSavedText?.take(500)
+                    )
+                    .apply()
 
-            captureFile.parentFile?.mkdirs()
+                backupCaptureFile()
 
-            captureFile.appendText(
-                newLines.joinToString("\n") + "\n",
-                Charsets.UTF_8
-            )
-
-            while (seenHashes.size > MAX_HASHES) {
-                val first = seenHashes.firstOrNull() ?: break
-                seenHashes.remove(first)
-            }
-
-            prefs.edit()
-                .putInt(KEY_COUNT, countLines(captureFile))
-                .putString(
-                    KEY_LAST_TEXT,
-                    lastSavedText?.take(500)
+                Log.i(
+                    TAG,
+                    "Saved $savedCount message revision(s)"
                 )
-                .putStringSet("capture_hashes", seenHashes)
-                .apply()
-
-            backupCaptureFile()
-
-            Log.i(
-                TAG,
-                "Saved ${newLines.size} message(s)"
-            )
+            }
 
         } catch (e: Exception) {
             Log.e(TAG, "Could not save messages", e)
         }
     }
 
-    @Synchronized
-    private fun rebuildIndex() {
---- More lines available. Use offset=601 to continue reading. Total lines: 725 ---
-        seenHashes.clear()
+    private fun createRecord(
+        messageKey: String,
+        revision: Int,
+        role: String,
+        text: String,
+        capturedAt: Long,
+        updatedAt: Long,
+        legacyHash: String,
+        contentHash: String
+    ): JSONObject {
+        return JSONObject().apply {
+            put("id", UUID.randomUUID().toString())
+            put("messageKey", messageKey)
+            put("revision", revision)
+            put("role", role)
+            put("text", text)
+            put("capturedAt", capturedAt)
+            put("updatedAt", updatedAt)
+            put("hash", legacyHash)
+            put("contentHash", contentHash)
+            put("textLength", text.length)
+            put("captureStatus", "stable")
+            put("schemaVersion", 3)
+            put("source", "accessibility-message")
+        }
+    }
 
-        if (!captureFile.exists()) return
+    private fun appendRecord(json: JSONObject): Boolean {
+        return try {
+            captureFile.parentFile?.mkdirs()
 
-        try {
-            captureFile.forEachLine(Charsets.UTF_8) { line ->
-                try {
-                    val json = JSONObject(line)
-                    val storedHash = json.optString("hash")
-                    val text = json.optString("text")
-                    val role = json.optString("role", "unknown")
-
-                    if (storedHash.isNotBlank()) {
-                        seenHashes.add(storedHash)
-                    }
-
-                    if (text.isNotBlank()) {
-                        seenHashes.add(
-                            hashText("$role\n$text")
-                        )
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "Skipping invalid JSONL line")
-                }
+            FileOutputStream(captureFile, true).use { stream ->
+                stream.write(
+                    (json.toString() + "\n")
+                        .toByteArray(Charsets.UTF_8)
+                )
+                stream.flush()
+                stream.fd.sync()
             }
 
-            while (seenHashes.size > MAX_HASHES) {
-                val first = seenHashes.firstOrNull() ?: break
-                seenHashes.remove(first)
-            }
-
-            prefs.edit()
-                .putStringSet("capture_hashes", seenHashes)
-                .apply()
-
+            true
         } catch (e: Exception) {
-            Log.e(TAG, "Index rebuild failed", e)
+            Log.e(TAG, "JSONL append failed", e)
+            false
         }
     }
 
@@ -653,7 +896,8 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                 return
             }
 
-            if (previousBackupFile.exists() &&
+            if (
+                previousBackupFile.exists() &&
                 previousBackupFile.length() > 0L
             ) {
                 previousBackupFile.copyTo(
@@ -726,3 +970,5 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             .apply()
     }
 }
+
+        

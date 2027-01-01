@@ -4,56 +4,60 @@ A local-first Android application for capturing visible ChatGPT messages, storin
 
 ## Current status
 
-The Android test build now includes an initial accessibility-based speaker classifier. In a live test on the developer's device, newly captured messages were observed with both `user` and `assistant` roles.
+The current test implementation captures visible ChatGPT messages through an Android Accessibility Service and stores them locally as JSONL records. A live device test observed both `user` and `assistant` roles.
 
-This is an early prototype: role detection uses the current ChatGPT Android accessibility-tree structure and layout heuristics. It is not a universal or guaranteed classifier. When evidence is insufficient, the implementation can label a candidate as `unknown`.
+This remains an experimental prototype. Role detection and message matching depend on the ChatGPT Android accessibility tree and screen layout; they are not guaranteed identifiers supplied by ChatGPT.
 
-### Current features
+## Current features
 
-- Android Accessibility Service scoped to the ChatGPT package.
-- Candidate extraction from the active ChatGPT accessibility window.
-- Initial `user` / `assistant` / `unknown` role classification using node structure and screen geometry.
-- Stability checks before saving a snapshot.
-- Editable and password fields are excluded from text collection.
-- Local JSONL storage with SHA-256-based duplicate suppression and schema version 2 records.
-- Local backup and previous-backup files.
-- Search and browse captured entries.
-- Export an individual entry or the full local history to Markdown.
+- Accessibility capture scoped to the ChatGPT Android package.
+- Active-window checks to avoid saving content while another app is foregrounded.
+- Initial `user` / `assistant` / `unknown` role classification using accessibility-node structure and screen geometry.
+- Debounce and stability checks before saving.
+- Exclusion of editable and password fields.
+- Local JSONL records with SHA-256 hashes and `schemaVersion: 3`.
+- Logical message identity through `messageKey`, with successive text changes stored as numbered revisions.
+- Persistent active-message tracking to associate visible updates with an existing logical message.
+- Backward compatibility: older records without `messageKey` remain separate entries.
+- Library groups revisions into one logical message and displays its latest text.
+- Detailed message view shows the saved revision history.
+- Search across the latest text and role.
+- Markdown export of the latest logical-message history and separate export of a message's revisions.
+- Local primary and previous backup files with restoration on service startup.
 - Light, warm-toned Jetpack Compose interface.
+
+## Device validation and known issues
+
+The test application has been built and run on the developer's Android device. A live capture test observed messages classified as both `user` and `assistant`, and the library loaded existing records.
+
+A later live test exposed an important remaining issue: some ChatGPT interface controls or accessibility labels (for example, dictation or send-message labels) can still appear as captured text. The classifier and UI-label filtering therefore need more validation before this should be treated as a reliable conversation archive.
+
+The current implementation uses temporary message keys and heuristic matching based on role, text similarity, and screen geometry. It can still split one message into multiple logical messages or incorrectly associate two nearby messages. Android does not expose a guaranteed permanent ChatGPT message ID through this accessibility flow.
 
 ## Project setup
 
 - Android application module: `:app`
 - Kotlin + Jetpack Compose
 - Gradle Kotlin DSL
-- Application ID currently used for testing: `com.memoryhub.capture.test`
+- Test application ID: `com.memoryhub.capture.test`
 - Namespace: `com.memoryhub.capture`
 
-Open the project in Android Studio or another Android Gradle environment. Build the debug variant with the Gradle task `:app:assembleDebug`.
+Open the project in Android Studio or another Android Gradle environment. Build the debug variant with `:app:assembleDebug`.
 
-The original signing material is intentionally excluded. Do not commit `release.keystore`, `release.properties`, passwords, local capture files, backups, or generated build output.
+Signing material is intentionally excluded. Never commit `release.keystore`, `release.properties`, passwords, local capture files, backups, exported conversations, or generated build output.
 
-## Privacy and permissions
+## Privacy and synchronization
 
-Captured text is stored locally in the app's private storage. The Accessibility Service is configured for the ChatGPT Android package and checks that ChatGPT is the active window before saving. These checks reduce accidental capture from other apps but are not an absolute privacy guarantee.
+Captured text is stored in the app's private local storage. The service is scoped to the ChatGPT Android package and checks the active window before saving. These safeguards reduce accidental capture from other apps but are not an absolute privacy guarantee.
 
-No cloud synchronization is implemented. Personal captured conversations and app-private data must never be committed to this repository.
+No cloud synchronization is implemented. Personal captured conversations, JSONL archives, backups, and app-private data must never be committed to this repository.
 
 ## Roadmap
 
-1. Continue validating role classification against different ChatGPT message layouts.
-2. Improve message-boundary detection and updates to an existing message while its text changes.
-3. Review duplicate suppression so intentionally repeated messages are not lost.
-4. Introduce conversation IDs and ordered message records.
-5. Add a conversation view and per-conversation Markdown export.
-6. Design optional, secure GitHub/archive synchronization as a separate feature, disabled by default.
-7. Preserve compatibility with existing JSONL records during future migrations.
-
-## Important limitations
-
-- The classifier depends on the ChatGPT Android accessibility UI and may need adjustment when that UI changes.
-- A successful live test of `user` and `assistant` labels does not prove correct classification for every message or layout.
-- `unknown` is preferable to guessing when the available accessibility evidence is ambiguous.
-- The current storage model is still based on captured message fragments; complete conversation boundaries and conversation IDs are not implemented.
-- Duplicate suppression currently uses a bounded set of role-and-text hashes. Identical repeated text may therefore be suppressed.
-- This repository contains source code only; never add personal captured conversations or app-private data.
+1. Improve filtering of ChatGPT interface controls and non-message accessibility labels.
+2. Validate role classification against more ChatGPT layouts and languages.
+3. Improve message-boundary detection and conservative revision matching.
+4. Introduce conversation IDs and ordered conversation records.
+5. Add conversation-level browsing and Markdown export.
+6. Design optional secure archive synchronization as a separate feature, disabled by default.
+7. Preserve compatibility with existing JSONL records during future schema changes.

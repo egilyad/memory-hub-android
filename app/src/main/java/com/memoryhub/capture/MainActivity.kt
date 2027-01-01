@@ -17,10 +17,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -85,11 +88,29 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private data class CapturedFragment(
+private data class CapturedRevision(
     val id: String,
     val role: String,
     val text: String,
-    val capturedAt: Long
+    val capturedAt: Long,
+    val updatedAt: Long,
+    val revision: Int,
+    val captureStatus: String
+)
+
+private data class RawCapturedRecord(
+    val groupKey: String,
+    val record: CapturedRevision
+)
+
+private data class CapturedFragment(
+    val id: String,
+    val messageKey: String,
+    val role: String,
+    val text: String,
+    val capturedAt: Long,
+    val updatedAt: Long,
+    val revisions: List<CapturedRevision>
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -123,6 +144,7 @@ private fun MemoryHubHome(
                 }
             }
         }
+
         pendingExport = ""
     }
 
@@ -137,11 +159,6 @@ private fun MemoryHubHome(
             Context.MODE_PRIVATE
         )
     }
-
-    val count = prefs.getInt(
-        MemoryHubAccessibilityService.KEY_COUNT,
-        0
-    )
 
     val lastText = prefs.getString(
         MemoryHubAccessibilityService.KEY_LAST_TEXT,
@@ -173,34 +190,124 @@ private fun MemoryHubHome(
             .any { it.equals(expected, ignoreCase = true) }
     }
 
+    /*
+     * Read JSONL records.
+     *
+     * New records are grouped by messageKey.
+     * Old records without messageKey remain separate.
+     * No existing JSONL data is modified.
+     */
     val fragments = remember(refreshKey) {
         runCatching {
-            File(
+            val captureFile = File(
                 context.filesDir,
                 MemoryHubAccessibilityService.CAPTURE_FILE
             )
+
+            val rawRecords = captureFile
                 .takeIf { it.exists() }
                 ?.readLines()
                 .orEmpty()
-                .mapNotNull { line ->
+                .mapIndexedNotNull { index, line ->
                     runCatching {
                         val json = JSONObject(line)
 
-                        CapturedFragment(
-                            id = json.optString("id"),
-                            role = json.optString("role", "unknown"),
-                            text = json.optString("text"),
-                            capturedAt = json.optLong("capturedAt")
+                        val id = json.optString("id")
+                            .takeIf { it.isNotBlank() }
+                            ?: "legacy-record-$index"
+
+                        val role = json.optString(
+                            "role",
+                            "unknown"
+                        )
+
+                        val text = json.optString("text")
+
+                        val capturedAt = json.optLong(
+                            "capturedAt",
+                            0L
+                        )
+
+                        val updatedAt = json.optLong(
+                            "updatedAt",
+                            capturedAt
+                        )
+
+                        val revision = json.optInt(
+                            "revision",
+                            1
+                        ).coerceAtLeast(1)
+
+                        val messageKey = json.optString(
+                            "messageKey"
+                        ).takeIf {
+                            it.isNotBlank() && it != "null"
+                        }
+
+                        val groupKey = messageKey
+                            ?: "legacy:$id"
+
+                        RawCapturedRecord(
+                            groupKey = groupKey,
+                            record = CapturedRevision(
+                                id = id,
+                                role = role,
+                                text = text,
+                                capturedAt = capturedAt,
+                                updatedAt = updatedAt,
+                                revision = revision,
+                                captureStatus = json.optString(
+                                    "captureStatus",
+                                    "legacy"
+                                )
+                            )
                         )
                     }.getOrNull()
                 }
-                .asReversed()
+
+            rawRecords
+                .groupBy { it.groupKey }
+                .map { (groupKey, entries) ->
+
+                    val orderedRevisions = entries
+                        .map { it.record }
+                        .sortedWith(
+                            compareBy<CapturedRevision> {
+                                it.revision
+                            }.thenBy {
+                                it.updatedAt
+                            }.thenBy {
+                                it.capturedAt
+                            }
+                        )
+
+                    val latest = orderedRevisions.last()
+
+                    CapturedFragment(
+                        id = latest.id,
+                        messageKey = groupKey,
+                        role = latest.role,
+                        text = latest.text,
+                        capturedAt = latest.capturedAt,
+                        updatedAt = latest.updatedAt,
+                        revisions = orderedRevisions
+                    )
+                }
+                .sortedByDescending {
+                    it.updatedAt
+                }
         }.getOrDefault(emptyList())
     }
 
     val filteredFragments = fragments.filter {
-        it.text.contains(searchQuery, ignoreCase = true) ||
-            it.role.contains(searchQuery, ignoreCase = true)
+        it.text.contains(
+            searchQuery,
+            ignoreCase = true
+        ) ||
+            it.role.contains(
+                searchQuery,
+                ignoreCase = true
+            )
     }
 
     val dateFormat = remember {
@@ -208,6 +315,76 @@ private fun MemoryHubHome(
             "dd.MM.yyyy HH:mm:ss",
             Locale.getDefault()
         )
+    }
+
+    fun formatDate(timestamp: Long): String {
+        return if (timestamp > 0L) {
+            dateFormat.format(Date(timestamp))
+        } else {
+            "Дата неизвестна"
+        }
+    }
+
+    fun buildLatestHistoryMarkdown(): String {
+        return buildString {
+            appendLine("# Memory Hub")
+            appendLine()
+            appendLine("Экспорт локальной истории")
+            appendLine()
+            appendLine("Логических сообщений: ${fragments.size}")
+            appendLine()
+
+            fragments
+                .asReversed()
+                .forEach { fragment ->
+
+                    appendLine("## ${fragment.role}")
+                    appendLine()
+                    appendLine(formatDate(fragment.updatedAt))
+                    appendLine()
+
+                    appendLine(fragment.text)
+                    appendLine()
+                    appendLine("---")
+                    appendLine()
+                }
+        }
+    }
+
+    fun buildRevisionMarkdown(
+        fragment: CapturedFragment
+    ): String {
+        return buildString {
+            appendLine("# Memory Hub")
+            appendLine()
+            appendLine("Роль: ${fragment.role}")
+            appendLine()
+            appendLine("История версий сообщения")
+            appendLine()
+            appendLine("Message key: ${fragment.messageKey}")
+            appendLine()
+
+            fragment.revisions.forEach { revision ->
+
+                appendLine("## Ревизия ${revision.revision}")
+                appendLine()
+
+                appendLine(
+                    "Дата: ${formatDate(revision.updatedAt)}"
+                )
+                appendLine()
+
+                appendLine(
+                    "Статус: ${revision.captureStatus}"
+                )
+                appendLine()
+
+                appendLine(revision.text)
+                appendLine()
+                appendLine("---")
+                appendLine()
+            }
+        }
     }
 
     Surface(
@@ -273,7 +450,7 @@ private fun MemoryHubHome(
                     )
 
                     Text(
-                        "Всего фрагментов: $count",
+                        "Всего сообщений: ${fragments.size}",
                         style = MaterialTheme.typography.headlineSmall
                     )
 
@@ -293,35 +470,9 @@ private fun MemoryHubHome(
 
                     Button(
                         onClick = {
-                            val markdown = buildString {
-                                appendLine("# Memory Hub")
-                                appendLine()
-                                appendLine("Экспорт локальной истории")
-                                appendLine()
-
-                                fragments.asReversed().forEach { fragment ->
-                                    appendLine("## ${fragment.role}")
-                                    appendLine()
-
-                                    if (fragment.capturedAt > 0L) {
-                                        appendLine(
-                                            dateFormat.format(
-                                                Date(fragment.capturedAt)
-                                            )
-                                        )
-                                        appendLine()
-                                    }
-
-                                    appendLine(fragment.text)
-                                    appendLine()
-                                    appendLine("---")
-                                    appendLine()
-                                }
-                            }
-
                             exportMarkdown(
                                 "memory-hub-history.md",
-                                markdown
+                                buildLatestHistoryMarkdown()
                             )
                         },
                         modifier = Modifier.fillMaxWidth()
@@ -338,14 +489,18 @@ private fun MemoryHubHome(
 
             OutlinedTextField(
                 value = searchQuery,
-                onValueChange = { searchQuery = it },
+                onValueChange = {
+                    searchQuery = it
+                },
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("Поиск по сохранённым фрагментам") },
+                label = {
+                    Text("Поиск по сохранённым сообщениям")
+                },
                 singleLine = true
             )
 
             Text(
-                "Найдено записей: ${filteredFragments.size}"
+                "Найдено сообщений: ${filteredFragments.size}"
             )
 
             LazyColumn(
@@ -354,7 +509,7 @@ private fun MemoryHubHome(
             ) {
                 items(
                     items = filteredFragments,
-                    key = { it.id }
+                    key = { it.messageKey }
                 ) { fragment ->
 
                     Card(
@@ -372,19 +527,25 @@ private fun MemoryHubHome(
                             modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                fragment.role,
-                                style = MaterialTheme.typography.titleSmall
-                            )
-
-                            if (fragment.capturedAt > 0L) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
                                 Text(
-                                    dateFormat.format(
-                                        Date(fragment.capturedAt)
-                                    ),
+                                    fragment.role,
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+
+                                Text(
+                                    "Версий: ${fragment.revisions.size}",
                                     style = MaterialTheme.typography.labelSmall
                                 )
                             }
+
+                            Text(
+                                formatDate(fragment.updatedAt),
+                                style = MaterialTheme.typography.labelSmall
+                            )
 
                             Text(
                                 fragment.text,
@@ -393,7 +554,7 @@ private fun MemoryHubHome(
                             )
 
                             Text(
-                                "Открыть →",
+                                "Открыть историю →",
                                 color = MaterialTheme.colorScheme.primary
                             )
                         }
@@ -404,60 +565,74 @@ private fun MemoryHubHome(
     }
 
     selectedFragment?.let { fragment ->
+
         AlertDialog(
             onDismissRequest = {
                 selectedFragment = null
             },
             title = {
-                Text("Фрагмент разговора")
+                Text("История сообщения")
             },
             text = {
                 Column(
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Роль: ${fragment.role}")
+                    Text(
+                        "Роль: ${fragment.role}",
+                        style = MaterialTheme.typography.titleSmall
+                    )
 
-                    if (fragment.capturedAt > 0L) {
-                        Text(
-                            dateFormat.format(
-                                Date(fragment.capturedAt)
+                    Text(
+                        "Всего версий: ${fragment.revisions.size}"
+                    )
+
+                    fragment.revisions.forEach { revision ->
+
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = Color(0xFFFFF4ED)
                             )
-                        )
-                    }
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    "Ревизия ${revision.revision}",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
 
-                    Text(fragment.text)
+                                Text(
+                                    formatDate(revision.updatedAt),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+
+                                Text(
+                                    "Статус: ${revision.captureStatus}",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+
+                                Text(revision.text)
+                            }
+                        }
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        val markdown = buildString {
-                            appendLine("# Memory Hub")
-                            appendLine()
-                            appendLine("Роль: ${fragment.role}")
-                            appendLine()
-
-                            if (fragment.capturedAt > 0L) {
-                                appendLine(
-                                    dateFormat.format(
-                                        Date(fragment.capturedAt)
-                                    )
-                                )
-                                appendLine()
-                            }
-
-                            appendLine(fragment.text)
-                        }
-
                         exportMarkdown(
-                            "memory-fragment.md",
-                            markdown
+                            "memory-message-revisions.md",
+                            buildRevisionMarkdown(fragment)
                         )
-
-                        selectedFragment = null
                     }
                 ) {
-                    Text("Сохранить MD")
+                    Text("Экспорт версий")
                 }
             },
             dismissButton = {
