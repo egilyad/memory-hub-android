@@ -2,6 +2,7 @@
 package com.memoryhub.capture.capture
 
 import android.accessibilityservice.AccessibilityService
+import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.os.Handler
@@ -24,8 +25,24 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         private const val TARGET_PACKAGE = "com.openai.chatgpt"
         private const val MAX_HASHES = 3000
         private const val MAX_TEXT_LENGTH = 20000
-        private const val DEBOUNCE_MS = 1200L
+        private const val DEBOUNCE_MS = 2200L
+        private const val CONFIRM_DELAY_MS = 900L
+        private const val REQUIRED_STABLE_PASSES = 2
+        private const val MAX_CONFIRMATION_ATTEMPTS = 4
     }
+
+    private data class MessageCandidate(
+        val role: String,
+        val text: String,
+        val top: Int,
+        val bottom: Int
+    )
+
+    private data class AssistantSegment(
+        val text: String,
+        val top: Int,
+        val bottom: Int
+    )
 
     private val handler = Handler(Looper.getMainLooper())
 
@@ -48,7 +65,9 @@ class MemoryHubAccessibilityService : AccessibilityService() {
     private val seenHashes = LinkedHashSet<String>()
 
     private var lastScheduledPackage: String? = null
-    private var lastCaptureTime = 0L
+    private var lastSnapshotSignature = ""
+    private var stablePasses = 0
+    private var confirmationAttempts = 0
 
     private val captureRunnable = Runnable {
         captureVisibleContent()
@@ -61,7 +80,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         rebuildIndex()
         updateStatistics()
 
-        Log.i(TAG, "Memory Hub accessibility service connected")
+        Log.i(TAG, "Memory Hub service connected")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -72,8 +91,6 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
         val packageName = event.packageName?.toString()
 
-        // Fail closed: any event from another or unknown package
-        // cancels the pending capture.
         if (packageName != TARGET_PACKAGE) {
             cancelPendingCapture()
             return
@@ -84,7 +101,9 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+
                 lastScheduledPackage = TARGET_PACKAGE
+                resetStability()
 
                 handler.removeCallbacks(captureRunnable)
                 handler.postDelayed(captureRunnable, DEBOUNCE_MS)
@@ -92,9 +111,16 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun resetStability() {
+        lastSnapshotSignature = ""
+        stablePasses = 0
+        confirmationAttempts = 0
+    }
+
     private fun cancelPendingCapture() {
         handler.removeCallbacks(captureRunnable)
         lastScheduledPackage = null
+        resetStability()
     }
 
     override fun onInterrupt() {
@@ -128,34 +154,63 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return
 
         try {
-            // Verify the actual window, not just the event package.
-            if (!isTargetPackage(root)) {
-                Log.w(TAG, "Capture cancelled: active window is not ChatGPT")
+            if (!isTargetPackage(root) || !isTargetAppActive()) {
                 return
             }
 
-            val collected = StringBuilder()
-            collectText(root, collected)
+            val candidates = findMessageCandidates(root)
 
-            val text = normalizeText(collected.toString())
-
-            if (text.length < 30) return
-
-            if (text.length > MAX_TEXT_LENGTH) {
-                Log.w(TAG, "Captured text exceeds limit")
+            if (candidates.isEmpty()) {
+                resetStability()
                 return
             }
 
-            // Recheck immediately before saving.
+            val signature = candidates.joinToString("\n---\n") {
+                "${it.role}\n${it.text}"
+            }
+
+            if (signature == lastSnapshotSignature) {
+                stablePasses++
+            } else {
+                lastSnapshotSignature = signature
+                stablePasses = 1
+            }
+
+            confirmationAttempts++
+
+            if (stablePasses < REQUIRED_STABLE_PASSES &&
+                confirmationAttempts < MAX_CONFIRMATION_ATTEMPTS
+            ) {
+                handler.removeCallbacks(captureRunnable)
+                handler.postDelayed(
+                    captureRunnable,
+                    CONFIRM_DELAY_MS
+                )
+                return
+            }
+
+            if (stablePasses < REQUIRED_STABLE_PASSES) {
+                return
+            }
+
             if (lastScheduledPackage != TARGET_PACKAGE ||
                 !isTargetPackage(root) ||
                 !isTargetAppActive()
             ) {
-                Log.w(TAG, "Capture cancelled: ChatGPT is no longer active")
                 return
+--- More lines available. Use offset=201 to continue reading. Total lines: 725 ---
             }
 
-            saveFragment(text)
+            val generating = containsGenerationStopControl(root)
+
+            val readyMessages = candidates.filter { candidate ->
+                candidate.text.length in 2..MAX_TEXT_LENGTH &&
+                    (!generating || candidate.role != "assistant")
+            }
+
+            saveMessages(readyMessages)
+
+            resetStability()
 
         } catch (e: Exception) {
             Log.e(TAG, "Capture failed", e)
@@ -164,31 +219,285 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun collectText(
-        node: AccessibilityNodeInfo?,
-        output: StringBuilder
+    private fun findMessageCandidates(
+        root: AccessibilityNodeInfo
+    ): List<MessageCandidate> {
+
+        val rootBounds = Rect()
+        root.getBoundsInScreen(rootBounds)
+
+        val screenWidth = rootBounds.width()
+        if (screenWidth <= 0) return emptyList()
+
+        val userMessages = mutableListOf<MessageCandidate>()
+        val assistantSegments = mutableListOf<AssistantSegment>()
+        val unknownMessages = mutableListOf<MessageCandidate>()
+
+        inspectTree(
+            root = root,
+            current = root,
+            screenWidth = screenWidth,
+            userMessages = userMessages,
+            assistantSegments = assistantSegments,
+            unknownMessages = unknownMessages,
+            isRoot = true
+        )
+
+        val assistantMessages = mergeAssistantSegments(
+            assistantSegments
+        )
+
+        return (
+            userMessages +
+            assistantMessages +
+            unknownMessages
+        ).sortedBy { it.top }
+    }
+
+    private fun inspectTree(
+        root: AccessibilityNodeInfo,
+        current: AccessibilityNodeInfo,
+        screenWidth: Int,
+        userMessages: MutableList<MessageCandidate>,
+        assistantSegments: MutableList<AssistantSegment>,
+        unknownMessages: MutableList<MessageCandidate>,
+        isRoot: Boolean
     ) {
-        if (node == null) return
+        if (current.isEditable || current.isPassword) return
 
-        // Never collect unsent text from editable or password fields.
-        if (node.isEditable || node.isPassword) return
+        val bounds = Rect()
+        current.getBoundsInScreen(bounds)
 
-        val text = node.text?.toString()
+        val className = current.className?.toString().orEmpty()
+
+        val isUserContainer =
+            !isRoot &&
+            className.endsWith("View") &&
+            !className.endsWith("TextView") &&
+            bounds.left >= screenWidth * 0.45f &&
+            bounds.right >= screenWidth * 0.85f &&
+            bounds.width() <= screenWidth * 0.72f
+
+        if (isUserContainer) {
+            val text = normalizeText(
+                collectPlainText(current)
+            )
+
+            if (text.length >= 2) {
+                userMessages.add(
+                    MessageCandidate(
+                        role = "user",
+                        text = text,
+                        top = bounds.top,
+                        bottom = bounds.bottom
+                    )
+                )
+            }
+
+            return
+        }
+
+        val text = current.text?.toString()?.trim().orEmpty()
+
+        val isTextView = className.endsWith("TextView")
+
+        if (isTextView && text.isNotBlank()) {
+            val isAssistantBlock =
+                bounds.left <= screenWidth * 0.35f &&
+                bounds.width() >= screenWidth * 0.45f
+
+            val isUnknownBlock =
+                !isAssistantBlock &&
+                bounds.width() >= screenWidth * 0.35f &&
+                text.length >= 30
+
+            if (isAssistantBlock && !isLikelyUiLabel(text)) {
+                assistantSegments.add(
+                    AssistantSegment(
+                        text = text,
+                        top = bounds.top,
+                        bottom = bounds.bottom
+                    )
+                )
+            } else if (isUnknownBlock && !isLikelyUiLabel(text)) {
+                unknownMessages.add(
+                    MessageCandidate(
+                        role = "unknown",
+                        text = text,
+                        top = bounds.top,
+                        bottom = bounds.bottom
+                    )
+                )
+            }
+        }
+
+        for (i in 0 until current.childCount) {
+            val child = current.getChild(i) ?: continue
+
+            try {
+                inspectTree(
+                    root = root,
+                    current = child,
+                    screenWidth = screenWidth,
+                    userMessages = userMessages,
+                    assistantSegments = assistantSegments,
+                    unknownMessages = unknownMessages,
+                    isRoot = false
+                )
+            } finally {
+                child.recycle()
+            }
+        }
+    }
+
+    private fun collectPlainText(
+        node: AccessibilityNodeInfo?
+    ): String {
+        if (node == null || node.isEditable || node.isPassword) {
+            return ""
+        }
+
+        val output = StringBuilder()
+
+        val ownText = node.text?.toString()
         val description = node.contentDescription?.toString()
 
-        if (!text.isNullOrBlank()) {
-            output.append(text).append('\n')
+        if (!ownText.isNullOrBlank()) {
+            output.append(ownText).append('\n')
         } else if (!description.isNullOrBlank()) {
             output.append(description).append('\n')
         }
 
         for (i in 0 until node.childCount) {
-            val child = node.getChild(i)
-            if (child != null) {
-                collectText(child, output)
+            val child = node.getChild(i) ?: continue
+
+            try {
+                output.append(collectPlainText(child))
+            } finally {
                 child.recycle()
             }
         }
+
+        return output.toString()
+    }
+
+    private fun mergeAssistantSegments(
+        segments: List<AssistantSegment>
+    ): List<MessageCandidate> {
+
+        if (segments.isEmpty()) return emptyList()
+
+        val sorted = segments.sortedBy { it.top }
+        val result = mutableListOf<MessageCandidate>()
+
+        val currentText = StringBuilder()
+        var currentTop = sorted.first().top
+        var currentBottom = sorted.first().bottom
+
+        for (index in sorted.indices) {
+            val segment = sorted[index]
+
+            if (index > 0) {
+                val gap = segment.top - currentBottom
+--- More lines available. Use offset=401 to continue reading. Total lines: 725 ---
+
+                if (gap > 120) {
+                    val mergedText = normalizeText(
+                        currentText.toString()
+                    )
+
+                    if (mergedText.isNotBlank()) {
+                        result.add(
+                            MessageCandidate(
+                                role = "assistant",
+                                text = mergedText,
+                                top = currentTop,
+                                bottom = currentBottom
+                            )
+                        )
+                    }
+
+                    currentText.clear()
+                    currentTop = segment.top
+                }
+            }
+
+            if (currentText.isNotEmpty()) {
+                currentText.append('\n')
+            }
+
+            currentText.append(segment.text)
+            currentBottom = maxOf(currentBottom, segment.bottom)
+        }
+
+        val finalText = normalizeText(currentText.toString())
+
+        if (finalText.isNotBlank()) {
+            result.add(
+                MessageCandidate(
+                    role = "assistant",
+                    text = finalText,
+                    top = currentTop,
+                    bottom = currentBottom
+                )
+            )
+        }
+
+        return result
+    }
+
+    private fun isLikelyUiLabel(text: String): Boolean {
+        val value = text.trim().lowercase()
+
+        val labels = listOf(
+            "chatgpt",
+            "новый чат",
+            "ответить chatgpt",
+            "хороший ответ",
+            "плохой ответ",
+            "скопировать",
+            "копировать",
+            "поделиться",
+            "прочитать вслух",
+            "остановить",
+            "сообщение",
+            "обработка заняла"
+        )
+
+        return labels.any { value.startsWith(it) }
+    }
+
+    private fun containsGenerationStopControl(
+        node: AccessibilityNodeInfo?
+    ): Boolean {
+        if (node == null) return false
+
+        val text = node.text?.toString().orEmpty().lowercase()
+        val description =
+            node.contentDescription?.toString().orEmpty().lowercase()
+
+        if (
+            text == "остановить" ||
+            text == "stop generating" ||
+            description == "остановить" ||
+            description == "stop generating"
+        ) {
+            return true
+        }
+
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+
+            try {
+                if (containsGenerationStopControl(child)) {
+                    return true
+                }
+            } finally {
+                child.recycle()
+            }
+        }
+
+        return false
     }
 
     private fun normalizeText(value: String): String {
@@ -197,7 +506,6 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             .lines()
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-            .distinct()
             .joinToString("\n")
             .trim()
     }
@@ -213,41 +521,56 @@ class MemoryHubAccessibilityService : AccessibilityService() {
     }
 
     @Synchronized
-    private fun saveFragment(text: String) {
+    private fun saveMessages(
+        messages: List<MessageCandidate>
+    ) {
+        if (messages.isEmpty()) return
+
         try {
-            val hash = hashText(text)
-
-            if (seenHashes.contains(hash)) return
-
             val now = System.currentTimeMillis()
+            val newLines = mutableListOf<String>()
+            var lastSavedText: String? = null
 
-            if (now - lastCaptureTime < 500L) return
+            for (message in messages) {
+                val text = message.text.trim()
 
-            val json = JSONObject().apply {
-                put("id", UUID.randomUUID().toString())
-                put("role", "assistant")
-                put("text", text)
-                put("capturedAt", now)
-                put("hash", hash)
+                if (text.length !in 2..MAX_TEXT_LENGTH) continue
+
+                val hash = hashText(
+                    "${message.role}\n$text"
+                )
+
+                if (seenHashes.contains(hash)) continue
+
+                val json = JSONObject().apply {
+                    put("id", UUID.randomUUID().toString())
+                    put("role", message.role)
+                    put("text", text)
+                    put("capturedAt", now)
+                    put("hash", hash)
+                    put("schemaVersion", 2)
+                    put("source", "accessibility-message")
+                }
+
+                newLines.add(json.toString())
+                seenHashes.add(hash)
+                lastSavedText = text
+            }
+
+            if (newLines.isEmpty()) return
+
+            if (lastScheduledPackage != TARGET_PACKAGE ||
+                !isTargetAppActive()
+            ) {
+                return
             }
 
             captureFile.parentFile?.mkdirs()
 
-            // Final privacy check immediately before file write.
-            if (lastScheduledPackage != TARGET_PACKAGE ||
-                !isTargetAppActive()
-            ) {
-                Log.w(TAG, "Save cancelled: ChatGPT is no longer active")
-                return
-            }
-
             captureFile.appendText(
-                json.toString() + "\n",
+                newLines.joinToString("\n") + "\n",
                 Charsets.UTF_8
             )
-
-            seenHashes.add(hash)
-            lastCaptureTime = now
 
             while (seenHashes.size > MAX_HASHES) {
                 val first = seenHashes.firstOrNull() ?: break
@@ -256,21 +579,28 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
             prefs.edit()
                 .putInt(KEY_COUNT, countLines(captureFile))
-                .putString(KEY_LAST_TEXT, text.take(500))
+                .putString(
+                    KEY_LAST_TEXT,
+                    lastSavedText?.take(500)
+                )
                 .putStringSet("capture_hashes", seenHashes)
                 .apply()
 
             backupCaptureFile()
 
-            Log.i(TAG, "Fragment captured")
+            Log.i(
+                TAG,
+                "Saved ${newLines.size} message(s)"
+            )
 
         } catch (e: Exception) {
-            Log.e(TAG, "Could not save fragment", e)
+            Log.e(TAG, "Could not save messages", e)
         }
     }
 
     @Synchronized
     private fun rebuildIndex() {
+--- More lines available. Use offset=601 to continue reading. Total lines: 725 ---
         seenHashes.clear()
 
         if (!captureFile.exists()) return
@@ -280,14 +610,17 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                 try {
                     val json = JSONObject(line)
                     val storedHash = json.optString("hash")
+                    val text = json.optString("text")
+                    val role = json.optString("role", "unknown")
 
                     if (storedHash.isNotBlank()) {
                         seenHashes.add(storedHash)
-                    } else {
-                        val text = json.optString("text")
-                        if (text.isNotBlank()) {
-                            seenHashes.add(hashText(text))
-                        }
+                    }
+
+                    if (text.isNotBlank()) {
+                        seenHashes.add(
+                            hashText("$role\n$text")
+                        )
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Skipping invalid JSONL line")
@@ -373,7 +706,6 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
     private fun updateStatistics() {
         val count = countLines(captureFile)
-
         var lastText: String? = null
 
         try {
