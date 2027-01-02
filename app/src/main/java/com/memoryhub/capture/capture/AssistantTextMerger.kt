@@ -54,7 +54,7 @@ internal object AssistantTextMerger {
         val limit = minOf(first.length, second.length)
         for (length in limit downTo MIN_OVERLAP_CHARS) {
             if (first.regionMatches(
-                    firstOffset = first.length - length,
+                    thisOffset = first.length - length,
                     other = second,
                     otherOffset = 0,
                     length = length,
