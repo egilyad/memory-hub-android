@@ -165,6 +165,19 @@ private fun MemoryHubHome(
         null
     )
 
+    val isDebuggableBuild =
+        (context.applicationInfo.flags and
+            android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+    val treeDiagnostic = if (isDebuggableBuild) {
+        prefs.getString(
+            MemoryHubAccessibilityService.KEY_TREE_DIAGNOSTIC_REPORT,
+            null
+        )
+    } else {
+        null
+    }
+
     val lastTextPreview = lastText
         ?.replace(Regex("\\s+"), " ")
         ?.trim()
@@ -478,6 +491,30 @@ private fun MemoryHubHome(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Экспортировать всю историю MD")
+                    }
+
+                    if (isDebuggableBuild) {
+                        Text(
+                            if (treeDiagnostic.isNullOrBlank()) {
+                                "Диагностика Accessibility появится после открытия ChatGPT."
+                            } else {
+                                "Структурный снимок Accessibility готов к экспорту."
+                            },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+
+                        Button(
+                            onClick = {
+                                exportMarkdown(
+                                    "chatgpt-accessibility-diagnostic.md",
+                                    treeDiagnostic.orEmpty()
+                                )
+                            },
+                            enabled = !treeDiagnostic.isNullOrBlank(),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Экспортировать диагностику Accessibility")
+                        }
                     }
                 }
             }

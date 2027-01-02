@@ -22,6 +22,8 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         const val KEY_COUNT = "capture_count"
         const val KEY_LAST_TEXT = "last_captured_text"
         const val CAPTURE_FILE = "captured_messages.jsonl"
+        const val KEY_TREE_DIAGNOSTIC_REPORT = "tree_diagnostic_report"
+        const val KEY_TREE_DIAGNOSTIC_SIGNATURE = "tree_diagnostic_signature"
 
         private const val TAG = "MemoryHubService"
         private const val TARGET_PACKAGE = "com.openai.chatgpt"
@@ -34,6 +36,8 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         private const val TRACKS_PREF = "active_message_tracks"
         private const val TRACK_MAX_AGE_MS = 15 * 60 * 1000L
         private const val MAX_TRACKS = 150
+        private const val MIN_TRACK_MATCH_CHARS = 40
+        private const val SHORT_TRACK_POSITION_TOLERANCE_PX = 48
     }
 
     private data class MessageCandidate(
@@ -175,6 +179,10 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                 return
             }
 
+            if (isDebuggableBuild()) {
+                saveTreeDiagnostic(root)
+            }
+
             val candidates = findMessageCandidates(root)
 
             if (candidates.isEmpty()) {
@@ -234,6 +242,28 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         } finally {
             root.recycle()
         }
+    }
+
+    private fun isDebuggableBuild(): Boolean {
+        return (applicationInfo.flags and
+            android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
+    private fun saveTreeDiagnostic(root: AccessibilityNodeInfo) {
+        val diagnostic = ChatGptResponseExtractor.inspect(root)
+        val previousSignature = prefs.getString(
+            KEY_TREE_DIAGNOSTIC_SIGNATURE,
+            null
+        )
+
+        if (diagnostic.signature == previousSignature) return
+
+        prefs.edit()
+            .putString(KEY_TREE_DIAGNOSTIC_SIGNATURE, diagnostic.signature)
+            .putString(KEY_TREE_DIAGNOSTIC_REPORT, diagnostic.report)
+            .apply()
+
+        Log.i(TAG, "Accessibility structure changed; diagnostic snapshot updated")
     }
 
     private fun findMessageCandidates(
@@ -409,6 +439,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val currentText = StringBuilder()
         var currentTop = sorted.first().top
         var currentBottom = sorted.first().bottom
+        val maxSegmentGapPx = (24f * resources.displayMetrics.density).toInt()
 
         for (index in sorted.indices) {
             val segment = sorted[index]
@@ -416,7 +447,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             if (index > 0) {
                 val gap = segment.top - currentBottom
 
-                if (gap > 120) {
+                if (gap > maxSegmentGapPx) {
                     val mergedText = normalizeText(
                         currentText.toString()
                     )
@@ -592,26 +623,40 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val overlapRatio = overlap.toDouble() /
             minOf(candidateHeight, trackHeight).toDouble()
 
-        if (topDifference > 260 && overlapRatio < 0.25) {
-            return -1.0
-        }
-
-        val textSimilarity = commonPrefixRatio(
+        val textSimilarity = AssistantTextMerger.similarity(
             candidate.text,
             track.text
         )
 
+        // A scroll can move a response far outside its previous screen
+        // coordinates. Only textual containment or a real overlap is safe
+        // evidence that two snapshots belong to the same assistant message.
+        if (textSimilarity <= 0.0) {
+            return -1.0
+        }
+
+        val shortestTextLength = minOf(
+            candidate.text.trim().length,
+            track.text.trim().length
+        )
+        val sameShortSnapshotAtSamePosition =
+            candidate.text.trim() == track.text.trim() &&
+                topDifference <= SHORT_TRACK_POSITION_TOLERANCE_PX
+
         if (
-            textSimilarity < 0.25 &&
-            topDifference > 45 &&
-            overlapRatio < 0.50
+            shortestTextLength < MIN_TRACK_MATCH_CHARS &&
+            !sameShortSnapshotAtSamePosition
         ) {
             return -1.0
         }
 
-        return textSimilarity * 1000.0 -
-            topDifference.toDouble() +
-            overlapRatio * 100.0
+        if (candidate.role != "assistant" && topDifference > 260 && overlapRatio < 0.25) {
+            return -1.0
+        }
+
+        return textSimilarity * 1000.0 +
+            overlapRatio * 100.0 -
+            (if (candidate.role == "assistant") 0.0 else topDifference.toDouble())
     }
 
     private fun loadTracks() {
@@ -714,7 +759,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
         val matchedKeys = mutableSetOf<String>()
         var lastSavedText: String? = null
-                var savedCount = 0
+        var savedCount = 0
 
         try {
             for (message in messages.sortedBy { it.top }) {
@@ -739,21 +784,33 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                     bestTrack.bottom = message.bottom
                     bestTrack.lastSeenAt = now
 
-                    if (bestTrack.text == text) {
+                    val mergedText = if (message.role == "assistant") {
+                        AssistantTextMerger.merge(bestTrack.text, text)
+                    } else {
+                        text
+                    }
+
+                    if (mergedText == null) {
+                        // Never replace a longer assistant snapshot with an
+                        // unrelated shorter viewport fragment.
+                        continue
+                    }
+
+                    if (bestTrack.text == mergedText) {
                         continue
                     }
 
                     val nextRevision = bestTrack.revision + 1
-                    val contentHash = hashText(text)
+                    val contentHash = hashText(mergedText)
                     val legacyHash = hashText(
-                        "${message.role}\n$text"
+                        "${message.role}\n$mergedText"
                     )
 
                     val json = createRecord(
                         messageKey = bestTrack.messageKey,
                         revision = nextRevision,
                         role = message.role,
-                        text = text,
+                        text = mergedText,
                         capturedAt = bestTrack.capturedAt,
                         updatedAt = now,
                         legacyHash = legacyHash,
@@ -764,12 +821,12 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                         continue
                     }
 
-                    bestTrack.text = text
+                    bestTrack.text = mergedText
                     bestTrack.revision = nextRevision
                     bestTrack.updatedAt = now
 
                     savedCount++
-                    lastSavedText = text
+                    lastSavedText = mergedText
 
                 } else {
                     val messageKey = UUID.randomUUID().toString()
@@ -858,7 +915,11 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             put("hash", legacyHash)
             put("contentHash", contentHash)
             put("textLength", text.length)
-            put("captureStatus", "stable")
+            put(
+                "captureStatus",
+                if (role == "assistant") "accessibility-visible" else "stable"
+            )
+            put("captureScope", "visible-accessibility-tree")
             put("schemaVersion", 3)
             put("source", "accessibility-message")
         }
