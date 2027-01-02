@@ -610,7 +610,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
 
         return textSimilarity * 1000.0 +
             overlapRatio * 100.0 -
-            if (candidate.role == "assistant") 0.0 else topDifference.toDouble()
+            (if (candidate.role == "assistant") 0.0 else topDifference.toDouble())
     }
 
     private fun loadTracks() {
@@ -713,7 +713,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val now = System.currentTimeMillis()
         val matchedKeys = mutableSetOf<String>()
         var lastSavedText: String? = null
-                var savedCount = 0
+        var savedCount = 0
 
         try {
             for (message in messages.sortedBy { it.top }) {
