@@ -45,6 +45,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.memoryhub.capture.capture.MemoryHubAccessibilityService
+import com.memoryhub.capture.export.ObsidianVaultExporter
+import com.memoryhub.capture.export.VaultMessage
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
@@ -299,6 +301,22 @@ private fun MemoryHubHome(
         }.getOrDefault(emptyList())
     }
 
+    var vaultStatus by remember { mutableStateOf<String?>(null) }
+    var pendingVault by remember { mutableStateOf<List<VaultMessage>>(emptyList()) }
+    val vaultLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            vaultStatus = runCatching {
+                val stream = context.contentResolver.openOutputStream(uri)
+                    ?: error("Не удалось открыть файл")
+                stream.use { ObsidianVaultExporter.writeVault(pendingVault, it) }
+                "Архив Obsidian сохранён"
+            }.getOrElse { "Ошибка экспорта: ${it.message ?: "неизвестная ошибка"}" }
+        }
+        pendingVault = emptyList()
+    }
+
     val filteredFragments = fragments.filter {
         it.text.contains(
             searchQuery,
@@ -479,6 +497,21 @@ private fun MemoryHubHome(
                     ) {
                         Text("Экспортировать всю историю MD")
                     }
+
+                    Button(
+                        onClick = {
+                            pendingVault = fragments.map {
+                                VaultMessage(it.messageKey, it.role, it.text, it.updatedAt)
+                            }
+                            vaultStatus = null
+                            vaultLauncher.launch("memory-hub-obsidian.zip")
+                        },
+                        enabled = fragments.isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Экспорт в Obsidian (ZIP)")
+                    }
+                    vaultStatus?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
 
