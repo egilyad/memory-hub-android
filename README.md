@@ -14,6 +14,8 @@ This remains an experimental prototype. Role detection and message matching depe
 - Active-window checks to avoid saving content while another app is foregrounded.
 - Initial `user` / `assistant` / `unknown` role classification using accessibility-node structure and screen geometry.
 - Debounce and stability checks before saving.
+- Scroll-event capture and conservative overlap-based merging of adjacent visible assistant-response snapshots.
+- Protection against replacing a longer assistant snapshot with an unrelated shorter viewport fragment.
 - Exclusion of editable and password fields.
 - Local JSONL records with SHA-256 hashes and `schemaVersion: 3`.
 - Logical message identity through `messageKey`, with successive text changes stored as numbered revisions.
@@ -32,7 +34,7 @@ The test application has been built and run on the developer's Android device. A
 
 A later live test exposed an important remaining issue: some ChatGPT interface controls or accessibility labels (for example, dictation or send-message labels) can still appear as captured text. The classifier and UI-label filtering therefore need more validation before this should be treated as a reliable conversation archive.
 
-The current implementation uses temporary message keys and heuristic matching based on role, text similarity, and screen geometry. It can still split one message into multiple logical messages or incorrectly associate two nearby messages. Android does not expose a guaranteed permanent ChatGPT message ID through this accessibility flow.
+The current implementation uses temporary message keys and heuristic matching based on role, textual overlap, and screen geometry. Overlapping assistant snapshots can now be joined when their shared text provides a clear boundary; snapshots without a reliable overlap are deliberately not guessed together. Large scroll jumps, inaccessible/off-screen text, and unusual ChatGPT layouts can still leave an answer incomplete or split it into multiple entries. Android does not expose a guaranteed permanent ChatGPT message ID through this accessibility flow. A saved `visible-accumulated` status means text was accumulated from visible accessibility snapshots; it is not proof that the entire response was captured.
 
 ## Project setup
 
@@ -54,10 +56,11 @@ No cloud synchronization is implemented. Personal captured conversations, JSONL 
 
 ## Roadmap
 
-1. Improve filtering of ChatGPT interface controls and non-message accessibility labels.
-2. Validate role classification against more ChatGPT layouts and languages.
-3. Improve message-boundary detection and conservative revision matching.
-4. Introduce conversation IDs and ordered conversation records.
-5. Add conversation-level browsing and Markdown export.
-6. Design optional secure archive synchronization as a separate feature, disabled by default.
-7. Preserve compatibility with existing JSONL records during future schema changes.
+1. Validate scroll-aware assistant-response accumulation on real long answers and different scroll distances.
+2. Improve filtering of ChatGPT interface controls and non-message accessibility labels.
+3. Validate role classification against more ChatGPT layouts and languages.
+4. Improve message-boundary detection and conservative revision matching.
+5. Introduce conversation IDs and ordered conversation records.
+6. Add conversation-level browsing and Markdown export.
+7. Design optional secure archive synchronization as a separate feature, disabled by default.
+8. Preserve compatibility with existing JSONL records during future schema changes.
