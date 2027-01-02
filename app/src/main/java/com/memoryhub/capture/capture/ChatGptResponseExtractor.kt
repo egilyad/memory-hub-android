@@ -25,8 +25,8 @@ internal object ChatGptResponseExtractor {
             .lowercase()
             .replace(Regex("\\s+"), " ")
 
-        return normalized == "read aloud" ||
-            normalized == "прочитать вслух"
+        return normalized.contains("read aloud") ||
+            normalized.contains("прочитать вслух")
     }
 
     fun inspect(root: AccessibilityNodeInfo): DiagnosticSnapshot {
@@ -81,7 +81,7 @@ internal object ChatGptResponseExtractor {
             ).joinToString(" ")
 
             if (isReadAloudLabel(label)) {
-                anchorPaths.add(path.takeLast(7).joinToString("\\n  "))
+                anchorPaths.add(path.takeLast(7).joinToString("\n  "))
             }
 
             val className = node.className?.toString().orEmpty()
