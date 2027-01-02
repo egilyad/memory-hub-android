@@ -592,10 +592,6 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val overlapRatio = overlap.toDouble() /
             minOf(candidateHeight, trackHeight).toDouble()
 
-        if (topDifference > 260 && overlapRatio < 0.25) {
-            return -1.0
-        }
-
         val textSimilarity = AssistantTextMerger.similarity(
             candidate.text,
             track.text
@@ -605,6 +601,10 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         // coordinates. Only textual containment or a real overlap is safe
         // evidence that two snapshots belong to the same assistant message.
         if (textSimilarity <= 0.0) {
+            return -1.0
+        }
+
+        if (candidate.role != "assistant" && topDifference > 260 && overlapRatio < 0.25) {
             return -1.0
         }
 
@@ -757,7 +757,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                     val nextRevision = bestTrack.revision + 1
                     val contentHash = hashText(mergedText)
                     val legacyHash = hashText(
-                        "${message.role}\n$text"
+                        "${message.role}\n$mergedText"
                     )
 
                     val json = createRecord(
@@ -780,7 +780,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                     bestTrack.updatedAt = now
 
                     savedCount++
-                    lastSavedText = text
+                    lastSavedText = mergedText
 
                 } else {
                     val messageKey = UUID.randomUUID().toString()
