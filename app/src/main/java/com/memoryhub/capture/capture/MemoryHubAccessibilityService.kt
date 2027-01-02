@@ -871,7 +871,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             put("textLength", text.length)
             put(
                 "captureStatus",
-                if (role == "assistant") "visible-accumulated" else "stable"
+                if (role == "assistant") "accessibility-visible" else "stable"
             )
             put("captureScope", "visible-accessibility-tree")
             put("schemaVersion", 3)
