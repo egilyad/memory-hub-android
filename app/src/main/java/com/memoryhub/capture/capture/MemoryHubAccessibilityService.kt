@@ -22,6 +22,8 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         const val KEY_COUNT = "capture_count"
         const val KEY_LAST_TEXT = "last_captured_text"
         const val CAPTURE_FILE = "captured_messages.jsonl"
+        const val KEY_TREE_DIAGNOSTIC_REPORT = "tree_diagnostic_report"
+        const val KEY_TREE_DIAGNOSTIC_SIGNATURE = "tree_diagnostic_signature"
 
         private const val TAG = "MemoryHubService"
         private const val TARGET_PACKAGE = "com.openai.chatgpt"
@@ -177,6 +179,10 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                 return
             }
 
+            if (isDebuggableBuild()) {
+                saveTreeDiagnostic(root)
+            }
+
             val candidates = findMessageCandidates(root)
 
             if (candidates.isEmpty()) {
@@ -236,6 +242,28 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         } finally {
             root.recycle()
         }
+    }
+
+    private fun isDebuggableBuild(): Boolean {
+        return (applicationInfo.flags and
+            android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    }
+
+    private fun saveTreeDiagnostic(root: AccessibilityNodeInfo) {
+        val diagnostic = ChatGptResponseExtractor.inspect(root)
+        val previousSignature = prefs.getString(
+            KEY_TREE_DIAGNOSTIC_SIGNATURE,
+            null
+        )
+
+        if (diagnostic.signature == previousSignature) return
+
+        prefs.edit()
+            .putString(KEY_TREE_DIAGNOSTIC_SIGNATURE, diagnostic.signature)
+            .putString(KEY_TREE_DIAGNOSTIC_REPORT, diagnostic.report)
+            .apply()
+
+        Log.i(TAG, "Accessibility structure changed; diagnostic snapshot updated")
     }
 
     private fun findMessageCandidates(
