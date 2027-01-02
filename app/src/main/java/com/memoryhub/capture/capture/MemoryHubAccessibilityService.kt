@@ -34,6 +34,8 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         private const val TRACKS_PREF = "active_message_tracks"
         private const val TRACK_MAX_AGE_MS = 15 * 60 * 1000L
         private const val MAX_TRACKS = 150
+        private const val MIN_TRACK_MATCH_CHARS = 40
+        private const val SHORT_TRACK_POSITION_TOLERANCE_PX = 48
     }
 
     private data class MessageCandidate(
@@ -409,6 +411,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         val currentText = StringBuilder()
         var currentTop = sorted.first().top
         var currentBottom = sorted.first().bottom
+        val maxSegmentGapPx = (24f * resources.displayMetrics.density).toInt()
 
         for (index in sorted.indices) {
             val segment = sorted[index]
@@ -416,7 +419,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             if (index > 0) {
                 val gap = segment.top - currentBottom
 
-                if (gap > 120) {
+                if (gap > maxSegmentGapPx) {
                     val mergedText = normalizeText(
                         currentText.toString()
                     )
@@ -601,6 +604,21 @@ class MemoryHubAccessibilityService : AccessibilityService() {
         // coordinates. Only textual containment or a real overlap is safe
         // evidence that two snapshots belong to the same assistant message.
         if (textSimilarity <= 0.0) {
+            return -1.0
+        }
+
+        val shortestTextLength = minOf(
+            candidate.text.trim().length,
+            track.text.trim().length
+        )
+        val sameShortSnapshotAtSamePosition =
+            candidate.text.trim() == track.text.trim() &&
+                topDifference <= SHORT_TRACK_POSITION_TOLERANCE_PX
+
+        if (
+            shortestTextLength < MIN_TRACK_MATCH_CHARS &&
+            !sameShortSnapshotAtSamePosition
+        ) {
             return -1.0
         }
 
