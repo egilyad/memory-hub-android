@@ -1,20 +1,26 @@
 package com.memoryhub.capture.capture
 
 /**
- * Merges overlapping visible snapshots of one assistant response.
+ * Merges visible snapshots only when their text provides strong evidence
+ * that they belong to the same logical assistant response.
  *
- * Accessibility only exposes the currently visible portion of a long response.
- * This helper joins adjacent snapshots when their text overlaps, and refuses
- * to guess when two snapshots have no reliable textual boundary.
+ * Short shared prefixes and short contained fragments are not identity
+ * evidence. Exact short snapshots remain stable, but callers should also
+ * check screen position before treating them as the same logical message.
  */
 internal object AssistantTextMerger {
-    private const val MIN_OVERLAP_CHARS = 32
+    private const val MIN_OVERLAP_CHARS = 40
 
     fun similarity(first: String, second: String): Double {
-        val a = first.trim()
-        val b = second.trim()
+        val a = normalize(first)
+        val b = normalize(second)
         if (a.isEmpty() || b.isEmpty()) return 0.0
-        if (a.contains(b) || b.contains(a)) return 1.0
+        if (a == b) return 1.0
+
+        val shorterLength = minOf(a.length, b.length)
+        if (a.contains(b) || b.contains(a)) {
+            return if (shorterLength >= MIN_OVERLAP_CHARS) 1.0 else 0.0
+        }
 
         val overlap = maxOf(
             longestSuffixPrefix(a, b),
@@ -22,20 +28,25 @@ internal object AssistantTextMerger {
         )
         if (overlap < MIN_OVERLAP_CHARS) return 0.0
 
-        return overlap.toDouble() / minOf(a.length, b.length).toDouble()
+        return overlap.toDouble() / shorterLength.toDouble()
     }
 
     /**
-     * Returns the combined text when containment or a sufficiently long
-     * suffix/prefix overlap proves continuity. Returns null otherwise.
+     * Returns the combined text only when containment or a suffix/prefix
+     * overlap of at least MIN_OVERLAP_CHARS proves continuity.
      */
     fun merge(existing: String, incoming: String): String? {
-        val first = existing.trim()
-        val second = incoming.trim()
+        val first = normalize(existing)
+        val second = normalize(incoming)
         if (first.isEmpty()) return second
         if (second.isEmpty()) return first
-        if (first.contains(second)) return first
-        if (second.contains(first)) return second
+        if (first == second) return first
+
+        val shorterLength = minOf(first.length, second.length)
+        if (first.contains(second) || second.contains(first)) {
+            if (shorterLength < MIN_OVERLAP_CHARS) return null
+            return if (first.length >= second.length) first else second
+        }
 
         val forward = longestSuffixPrefix(first, second)
         if (forward >= MIN_OVERLAP_CHARS) {
@@ -49,6 +60,11 @@ internal object AssistantTextMerger {
 
         return null
     }
+
+    private fun normalize(value: String): String = value
+        .replace("\r\n", "\n")
+        .replace('\r', '\n')
+        .trim()
 
     private fun longestSuffixPrefix(first: String, second: String): Int {
         val limit = minOf(first.length, second.length)
