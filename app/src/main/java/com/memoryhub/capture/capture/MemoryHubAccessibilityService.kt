@@ -608,9 +608,9 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             return -1.0
         }
 
-        return textSimilarity * 1000.0 -
-            topDifference.toDouble() +
-            overlapRatio * 100.0
+        return textSimilarity * 1000.0 +
+            overlapRatio * 100.0 -
+            if (candidate.role == "assistant") 0.0 else topDifference.toDouble()
     }
 
     private fun loadTracks() {
