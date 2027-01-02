@@ -14,6 +14,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Memory Hub"  
+rootProject.name = "Memory Hub - Full Answer"  
 
 include(":app")
