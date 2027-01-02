@@ -36,13 +36,12 @@ class AssistantTextMergerTest {
 
     @Test
     fun mergesInReverseOrderWhenUserScrollsBackUp() {
-        val lower = "Continuation of the response after the shared passage."
-        val upper = "The earlier part of the response, including the shared passage."
-        val first = "The shared passage. " + lower
-        val second = upper + " The shared passage."
+        val shared = "This is the shared passage that connects both viewport snapshots."
+        val first = shared + " Here is the later continuation."
+        val second = "Here is the earlier introduction. " + shared
 
         assertEquals(
-            second + lower.removePrefix("Continuation"),
+            second + first.removePrefix(shared),
             AssistantTextMerger.merge(first, second)
         )
     }
