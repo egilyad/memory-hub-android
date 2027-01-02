@@ -47,11 +47,11 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.memoryhub.capture.test"  
+        applicationId = "com.memoryhub.capture.diagnostic"  
         minSdk = 21  
         targetSdk = 36  
         versionCode = 2
-        versionName = "1.1-test"
+        versionName = "1.2-diagnostic"
         
         vectorDrawables { 
             useSupportLibrary = true
