@@ -117,7 +117,8 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED,
-            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
 
                 lastScheduledPackage = TARGET_PACKAGE
                 resetStability()
@@ -596,16 +597,15 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             return -1.0
         }
 
-        val textSimilarity = commonPrefixRatio(
+        val textSimilarity = AssistantTextMerger.similarity(
             candidate.text,
             track.text
         )
 
-        if (
-            textSimilarity < 0.25 &&
-            topDifference > 45 &&
-            overlapRatio < 0.50
-        ) {
+        // A scroll can move a response far outside its previous screen
+        // coordinates. Only textual containment or a real overlap is safe
+        // evidence that two snapshots belong to the same assistant message.
+        if (textSimilarity <= 0.0) {
             return -1.0
         }
 
@@ -739,12 +739,22 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                     bestTrack.bottom = message.bottom
                     bestTrack.lastSeenAt = now
 
-                    if (bestTrack.text == text) {
+                    val mergedText = if (message.role == "assistant") {
+                        AssistantTextMerger.merge(bestTrack.text, text)
+                    } else {
+                        text
+                    } ?: run {
+                        // Never replace a longer assistant snapshot with an
+                        // unrelated shorter viewport fragment.
+                        continue
+                    }
+
+                    if (bestTrack.text == mergedText) {
                         continue
                     }
 
                     val nextRevision = bestTrack.revision + 1
-                    val contentHash = hashText(text)
+                    val contentHash = hashText(mergedText)
                     val legacyHash = hashText(
                         "${message.role}\n$text"
                     )
@@ -753,7 +763,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                         messageKey = bestTrack.messageKey,
                         revision = nextRevision,
                         role = message.role,
-                        text = text,
+                        text = mergedText,
                         capturedAt = bestTrack.capturedAt,
                         updatedAt = now,
                         legacyHash = legacyHash,
@@ -764,7 +774,7 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                         continue
                     }
 
-                    bestTrack.text = text
+                    bestTrack.text = mergedText
                     bestTrack.revision = nextRevision
                     bestTrack.updatedAt = now
 
@@ -858,7 +868,11 @@ class MemoryHubAccessibilityService : AccessibilityService() {
             put("hash", legacyHash)
             put("contentHash", contentHash)
             put("textLength", text.length)
-            put("captureStatus", "stable")
+            put(
+                "captureStatus",
+                if (role == "assistant") "visible-accumulated" else "stable"
+            )
+            put("captureScope", "visible-accessibility-tree")
             put("schemaVersion", 3)
             put("source", "accessibility-message")
         }
