@@ -743,7 +743,9 @@ class MemoryHubAccessibilityService : AccessibilityService() {
                         AssistantTextMerger.merge(bestTrack.text, text)
                     } else {
                         text
-                    } ?: run {
+                    }
+
+                    if (mergedText == null) {
                         // Never replace a longer assistant snapshot with an
                         // unrelated shorter viewport fragment.
                         continue
